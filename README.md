@@ -1,5 +1,7 @@
 # Ядро Плагиновой Системы (Micro-Kernel Architecture)
 
+[![CI](https://github.com/Alex1Senpai/microcore/actions/workflows/ci.yml/badge.svg)](https://github.com/Alex1Senpai/microcore/actions/workflows/ci.yml)
+
 Это распределенная, мультипроцессная система для управления бизнес-процессами через плагины. Система обеспечивает изоляцию плагинов, безопасную загрузку и взаимодействие через шину событий Redis.
 
 ## Основные возможности
