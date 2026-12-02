@@ -23,7 +23,8 @@ class QueueManager:
                 host=settings.REDIS_HOST,
                 port=settings.REDIS_PORT,
                 db=settings.REDIS_DB,
-                decode_responses=True
+                decode_responses=True,
+                socket_connect_timeout=2,
             )
             await self._redis.ping()
             self._is_connected = True

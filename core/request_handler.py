@@ -1,8 +1,9 @@
 import logging
 import asyncio
+import inspect
 import json
 import uuid
-from typing import Callable, Dict, Any, Awaitable
+from typing import Callable, Dict, Any, Optional, Tuple
 from .security import SecurityManager
 from .data_models import ApiResponse
 from .config import settings
@@ -15,30 +16,37 @@ class RequestBus:
         self._security = security_manager
         # Локальные обработчики больше не используются для межпроцессного взаимодействия,
         # но могут использоваться ядром для обработки системных вызовов.
-        self._local_handlers: Dict[str, Callable] = {} 
+        # topic -> (handler, required_permission)
+        self._local_handlers: Dict[str, Tuple[Callable, Optional[str]]] = {}
         self._redis_sub = None
         self._redis_pub = None
+        self._listener_task: Optional[asyncio.Task] = None
         self._response_futures: Dict[str, asyncio.Future] = {}
 
+    def _new_redis_client(self):
+        return redis.Redis(
+            host=settings.REDIS_HOST,
+            port=settings.REDIS_PORT,
+            db=settings.REDIS_DB,
+            decode_responses=True,
+            socket_connect_timeout=2,
+        )
+
     async def initialize(self):
-        """Инициализация Redis."""
-        self._redis_pub = redis.Redis(
-            host=settings.REDIS_HOST,
-            port=settings.REDIS_PORT,
-            db=settings.REDIS_DB,
-            decode_responses=True
-        )
-        # Отдельное соединение для подписки (необязательно для RequestBus ядра, 
-        # если оно только шлет запросы, но нужно для получения ответов в RPC)
-        self._redis_sub = redis.Redis(
-            host=settings.REDIS_HOST,
-            port=settings.REDIS_PORT,
-            db=settings.REDIS_DB,
-            decode_responses=True
-        )
-        
+        """Подключение к Redis. Без Redis шина работает только с локальными обработчиками ядра."""
+        try:
+            self._redis_pub = self._new_redis_client()
+            # Отдельное соединение для подписки: нужно, чтобы получать ответы в RPC
+            self._redis_sub = self._new_redis_client()
+            await self._redis_pub.ping()
+        except Exception as e:
+            logger.warning(f"Redis unavailable ({e}). RequestBus runs in local-only mode.")
+            self._redis_pub = None
+            self._redis_sub = None
+            return
+
         # Запускаем слушателя ответов
-        asyncio.create_task(self._listen_for_responses())
+        self._listener_task = asyncio.create_task(self._listen_for_responses())
         logger.info("RequestBus initialized (Redis Mode).")
 
     async def _listen_for_responses(self):
@@ -60,8 +68,7 @@ class RequestBus:
 
     def register_handler(self, topic: str, handler: Callable, required_permission: str = None):
         """Регистрация локального обработчика (для самого Ядра)."""
-        self._local_handlers[topic] = handler
-        # TODO: Сохранять пермиссии для проверки при входящих запросах из Redis
+        self._local_handlers[topic] = (handler, required_permission)
         logger.info(f"Registered LOCAL handler for '{topic}'")
 
     async def dispatch(self, topic: str, payload: Any, token: str, use_cache: bool = False, timeout: int = 5) -> ApiResponse:
@@ -71,12 +78,24 @@ class RequestBus:
         try:
             requester_name = self._security.validate_token(token)
             
-            # 1. Проверяем локальные хендлеры (если запрос к самому ядру)
-            if topic in self._local_handlers:
-                # ... логика локального вызова ...
-                pass
+            # 1. Локальные обработчики ядра: прямой вызов с проверкой прав
+            local = self._local_handlers.get(topic)
+            if local:
+                handler, required_permission = local
+                if required_permission and not self._security.check_permission(token, required_permission):
+                    return ApiResponse(
+                        success=False,
+                        error=f"Permission denied: '{topic}' requires '{required_permission}'",
+                    )
+                result = handler(payload, requester_name)
+                if inspect.isawaitable(result):
+                    result = await asyncio.wait_for(result, timeout=timeout)
+                return ApiResponse(success=True, data=result)
 
             # 2. RPC через Redis
+            if self._redis_pub is None:
+                return ApiResponse(success=False, error=f"No local handler for '{topic}' and Redis is not connected")
+
             request_id = str(uuid.uuid4())
             message = {
                 "request_id": request_id,
